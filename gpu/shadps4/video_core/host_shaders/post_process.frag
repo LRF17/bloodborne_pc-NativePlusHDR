@@ -40,17 +40,19 @@ layout (push_constant) uniform settings {
     float hdr_saturation;
     float hdr_highlight_saturation;
     float hdr_blowout;
-    uint hdr_tonemapper;   // bbport: 0 Neutwo, 1 PsychoV30 hybrid, 2 Vanilla, 3 PsychoV30 scene (mode 5)
+    uint hdr_tonemapper;   // bbport: 0 Neutwo, 1 PsychoV30 hybrid, 2 Vanilla, 3 PsychoV scene, 4 Vanilla+ (mode 5)
     uint hdr_per_channel;  // bbport: Neutwo per channel (else on luminance, hue kept)
     float hdr_bloom;       // bbport: the game's bloom, 0 none .. 1 the game's .. 2 double
     float hdr_vignette;    // bbport: the game's vignettes, 0 none .. 1 the game's .. 2 double
     uint hdr_native16;     // bbport: the 16-bit chain's frame: 1 linear, 2 sRGB encoded (HDR > 1)
     float hdr_black_floor; // bbport: the game's black level taken to 0 (units of paper white)
+    bool sdr_on_hdr;
 } pp;
 
 const uint TONEMAPPER_PSYCHOV_HYBRID = 1u;
 const uint TONEMAPPER_VANILLA = 2u;
 const uint TONEMAPPER_PSYCHOV_SCENE = 3u;
+const uint TONEMAPPER_VANILLA_PLUS = 4u;
 
 const vec3 LUMA709 = vec3(0.2126390059, 0.7151686788, 0.0721923154);
 
@@ -245,8 +247,10 @@ vec3 native16_nits(vec3 v) {
     float peak = max(pp.hdr_peak_nits / pp.hdr_paper_white, 1.0);
     float l_sdr = dot(lin_sdr, LUMA709);
     vec3 t = lin;
-    // PsychoV30 (scene): the composite already tonemapped the scene to the peak; only encoded here.
-    if (pp.hdr_tonemapper != TONEMAPPER_PSYCHOV_SCENE) {
+    // PsychoV and Vanilla+ (scene): the composite already tonemapped the scene to the peak; only
+    // encoded here.
+    if (pp.hdr_tonemapper != TONEMAPPER_PSYCHOV_SCENE &&
+        pp.hdr_tonemapper != TONEMAPPER_VANILLA_PLUS) {
         float l = dot(lin, LUMA709);
         // Strength: the luminance above white raised to this power.
         if (l > 1.0) {
@@ -274,8 +278,21 @@ vec3 native16_nits(vec3 v) {
     return debug_nits(nits, t, l_sdr, scene, peak);
 }
 
+// bbport: Windows decodes an SDR swapchain on an HDR display with the piecewise sRGB curve, while
+// an SDR display (and the TV the game was graded on) applies gamma 2.2. Near black the sRGB curve
+// is several times brighter, which lifts the blacks. Re-encode so that decode gives gamma 2.2.
+vec3 gamma22_for_srgb_decode(vec3 encoded) {
+    vec3 rgb = pow(max(encoded, 0.0), vec3(2.2));
+    return mix(a * pow(rgb, vec3(1.0 / 2.4)) - b, d * rgb, lessThan(rgb, vec3(cutoff)));
+}
+
 void main() {
-    vec4 color_linear = texture(texSampler, uv);
+    // bbport: the outermost pixel ring takes the colour of the ring inside it. The UI is drawn
+    // at the output size, twice its 1080p canvas at 4K, so the anti-aliased fringe Scaleform most
+    // likely puts around its shapes covers the first row of a full-screen fade only 3/4: the picture
+    // behind showed through as a light line along the top during cutscenes.
+    vec2 inner = 1.5 / vec2(textureSize(texSampler, 0));
+    vec4 color_linear = texture(texSampler, clamp(uv, inner, 1.0 - inner));
     if (pp.hdr && pp.hdr_test_pattern) {
         color = vec4(pq_encode(test_pattern_nits(uv)), 1.0);
     } else if (pp.hdr && pp.hdr_native16 != 0u) {
@@ -352,6 +369,8 @@ void main() {
         color = vec4(pq_encode(nits), 1.0);
     } else {
         if (pp.srgb_input) color_linear.rgb = degamma(color_linear.rgb);
-        color = vec4(gamma(color_linear.rgb), color_linear.a);
+        vec3 encoded = gamma(color_linear.rgb);
+        if (pp.sdr_on_hdr) encoded = gamma22_for_srgb_decode(encoded);
+        color = vec4(encoded, color_linear.a);
     }
 }

@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <thread>
 #include <unordered_map>
 #include <shared_mutex>
 #include <variant>
@@ -14,7 +18,6 @@
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
-#include "vulkan/vulkan.hpp"
 
 template <>
 struct std::hash<vk::ShaderModule> {
@@ -74,7 +77,6 @@ struct Program {
 struct DrawIndirectParams {
     u16 vertex_sgpr_offset;
     u32 instance_sgpr_offset;
-    bool is_indirect;
 };
 
 } // namespace Vulkan
@@ -116,6 +118,9 @@ struct PrepWorker {
 
 struct PreparedDraw;
 
+/// bbport: counts prepared draws whose V#s were stale; logs the total every 5 s at most.
+void NoteStaleVertexInputs();
+
 class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
@@ -123,7 +128,18 @@ public:
     ~PipelineCache();
 
     void WarmUp();
+    /// bbport: the motion pipelines left for after the object-motion buffers exist (their
+    /// addresses are given when the pipelines are made); the rasterizer calls it once.
+    void WarmUpMotion();
+    /// bbport: cached permutations no preloaded pipeline uses (WarmUpMotion).
+    u32 FillPermutations(bool motion);
     void Sync();
+    void NoteMotionFrame();
+
+    /// bbport: the driver's own pipeline cache (its compiled GPU code), kept on disk next to the
+    /// shader cache: a pipeline the driver built once is not compiled again on the next start.
+    void CreateDriverCache();
+    void SaveDriverCache();
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
@@ -194,12 +210,46 @@ private:
     /// bbport: exclusive for program/permutation insertions, shared for worker lookups.
     std::shared_mutex programs_mutex;
     u64 prepared_hits = 0, prepared_misses = 0;
+    std::atomic<u64> motion_selections{}, motion_varying_fallbacks{};
+    u64 motion_frames{}; ///< GPU-thread frame count; selection counters include workers
     const PreparedDraw* used_prepared = nullptr;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};
-    u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+    std::atomic<u32> num_new_pipelines{}; // new pipelines added to the cache since the game start
+
+    /// bbport: preloaded pipelines are collected first and then built on all CPU cores.
+    struct PreloadJob;
+    std::vector<PreloadJob>* preload_jobs{};
+    u32 BuildPreloaded(std::vector<PreloadJob>& jobs); ///< the number that failed
+    /// bbport: motion pipeline keys WarmUp read and left for WarmUpMotion; the cache stays in
+    /// its preload state (Storage::DataBase::FinishPreload) until then.
+    std::vector<std::vector<u8>> deferred_motion;
+    bool motion_pass = false;
+    bool preload_open = false;
+
+    std::filesystem::path driver_cache_file;
+    std::atomic<u32> driver_cache_changes{}; ///< pipelines made since the last save
+    std::mutex driver_cache_mutex;
+    std::condition_variable_any driver_cache_cv;
+    std::jthread driver_cache_saver;
+
+    /// bbport: by default (BB_ASYNC_PIPELINES=0: off), a new graphics pipeline is set up on the
+    /// GPU thread and built by the driver on worker threads; its draws are skipped until it is
+    /// ready (no stutter, objects can appear a moment late). GPU thread only, except the counter.
+    struct AsyncBuild {
+        GraphicsPipelineKey key;
+        u64 hash;
+        GraphicsPipeline::SerializationSupport sdata;
+        GraphicsPipeline* pipeline;
+    };
+    std::vector<AsyncBuild> async_builds;
+    std::atomic<u32> async_done{};
+    u32 async_seen{};
+    void FinishAsyncBuilds();
+    struct BuildWorkers;
+    std::unique_ptr<BuildWorkers> build_workers; ///< last: stopped before the pipelines go
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

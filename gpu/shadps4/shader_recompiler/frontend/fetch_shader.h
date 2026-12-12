@@ -3,7 +3,9 @@
 
 #pragma once
 
-#include "common/small_vector.h"
+#include <cstring>
+#include <optional>
+#include <vector>
 #include "common/types.h"
 #include "shader_recompiler/info.h"
 
@@ -21,14 +23,15 @@ struct VertexAttribute {
         Plain = 3,
     };
 
+    u8 semantic;      ///< Semantic index of the attribute
     u8 dest_vgpr;     ///< Destination VGPR to load first component.
     u8 num_elements;  ///< Number of components to load
     u8 sgpr_base;     ///< SGPR that contains the pointer to the list of vertex V#
     u8 dword_offset;  ///< The dword offset of the V# that describes this attribute.
     u8 instance_data; ///< Indicates that the buffer will be accessed in instance rate
     u8 inst_offset;   ///< Instruction offset applied on the formatted buffer loads
-    u8 data_format;   ///< Data format override when typed buffer loads are used
-    u8 num_format;    ///< Number format override when typed buffer loads are used
+    u8 data_format{}; ///< Data format override when typed buffer loads are used
+    u8 num_format{};  ///< Number format override when typed buffer loads are used
 
     InstanceIdType GetStepRate() const {
         return static_cast<InstanceIdType>(instance_data);
@@ -44,12 +47,16 @@ struct VertexAttribute {
         return buffer;
     }
 
-    bool operator==(const VertexAttribute& other) const = default;
+    bool operator==(const VertexAttribute& other) const {
+        return semantic == other.semantic && dest_vgpr == other.dest_vgpr &&
+               num_elements == other.num_elements && sgpr_base == other.sgpr_base &&
+               dword_offset == other.dword_offset && instance_data == other.instance_data;
+    }
 };
 
 struct FetchShaderData {
     u32 size = 0;
-    SmallVector<VertexAttribute, 8> attributes;
+    std::vector<VertexAttribute> attributes;
     s8 vertex_offset_sgpr = -1;   ///< SGPR of vertex offset from VADDR
     s8 instance_offset_sgpr = -1; ///< SGPR of instance offset from VADDR
 
@@ -58,8 +65,16 @@ struct FetchShaderData {
                instance_offset_sgpr == other.instance_offset_sgpr;
     }
 
-    bool Empty() const {
-        return size == 0;
+    /// bbport: every attribute's V# still reads as in `sharps`, a copy taken earlier (from
+    /// Jgamrot/bloodborne_pc 54b2ca589e, via SpartanPort bc78995e).
+    bool SharpsUnchanged(const Shader::Info& info, const AmdGpu::Buffer* sharps) const noexcept {
+        for (size_t i = 0; i < attributes.size(); ++i) {
+            const auto now = attributes[i].GetSharp(info);
+            if (std::memcmp(&now, &sharps[i], sizeof(now)) != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void Serialize(Serialization::Archive& ar) const;
@@ -68,6 +83,6 @@ struct FetchShaderData {
 
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
-bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data);
+std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info);
 
 } // namespace Shader::Gcn

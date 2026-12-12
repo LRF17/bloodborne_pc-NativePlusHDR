@@ -217,7 +217,6 @@ public:
     void V_CVT_F32_F64(const GcnInst& inst);
     void V_CVT_F64_F32(const GcnInst& inst);
     void V_CVT_F32_UBYTE(u32 index, const GcnInst& inst);
-    void V_TRUNC_F64(const GcnInst& inst);
     void V_FLOOR_F64(const GcnInst& inst);
     void V_FRACT_F32(const GcnInst& inst);
     void V_TRUNC_F32(const GcnInst& inst);
@@ -225,14 +224,12 @@ public:
     void V_RNDNE_F32(const GcnInst& inst);
     void V_FLOOR_F32(const GcnInst& inst);
     void V_EXP_F32(const GcnInst& inst);
-    void V_LOG_CLAMP_F32(const GcnInst& inst);
     void V_LOG_F32(const GcnInst& inst);
     void V_RCP_F32(const GcnInst& inst);
-    void V_RCP_CLAMP_F32(const GcnInst& inst);
     void V_RCP_LEGACY_F32(const GcnInst& inst);
     void V_RCP_F64(const GcnInst& inst);
-    void V_RSQ_LEGACY_F32(const GcnInst& inst);
     void V_RSQ_F32(const GcnInst& inst);
+    void V_RCP_CLAMP_F32(const GcnInst& inst);
     void V_RSQ_CLAMP_F32(const GcnInst& inst);
     void V_SQRT_F32(const GcnInst& inst);
     void V_SIN_F32(const GcnInst& inst);
@@ -252,8 +249,9 @@ public:
     void V_MOVRELSD_B32(const GcnInst& inst);
 
     // VOPC
-    void V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst);
-    void V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst);
+    /// bbport: or_nan: the V_CMP_N* form, also true when a source is NaN (GCN float rules).
+    void V_CMP_F32(ConditionOp op, bool set_exec, const GcnInst& inst, bool or_nan = false);
+    void V_CMP_F64(ConditionOp op, bool set_exec, const GcnInst& inst, bool or_nan = false);
     void V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst);
     void V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst);
     void V_CMP_CLASS_F32(const GcnInst& inst);
@@ -287,7 +285,6 @@ public:
     void V_ALIGNBIT_B32(const GcnInst& inst);
     void V_ALIGNBYTE_B32(const GcnInst& inst);
     void V_MUL_F64(const GcnInst& inst);
-    void V_MIN_F64(const GcnInst& inst);
     void V_MAX_F64(const GcnInst& inst);
     void V_MUL_LO_U32(const GcnInst& inst);
     void V_MUL_HI_U32(bool is_signed, const GcnInst& inst);
@@ -380,10 +377,14 @@ private:
 
     // Vector ALU Helpers
     IR::U32 GetCarryIn(const GcnInst& inst);
+    IR::F32 MulLegacy(const IR::F32& a, const IR::F32& b);
+    IR::F32 ClampInfinity(const IR::F32& value);
     void SetCarryOut(const GcnInst& inst, const IR::U1& carry);
-    IR::F32 LegacyMul(const IR::F32& a, const IR::F32& b);
     IR::U32 VMovRelSHelper(u32 src_vgprno, const IR::U32 m0);
     void VMovRelDHelper(u32 dst_vgprno, const IR::U32 src_val, const IR::U32 m0);
+
+    IR::F32 SelectCubeResult(const IR::F32& x, const IR::F32& y, const IR::F32& z,
+                             const IR::F32& x_res, const IR::F32& y_res, const IR::F32& z_res);
 
     void ExportRenderTarget(const GcnInst& inst);
     void ExportDepth(const GcnInst& inst);
@@ -399,7 +400,7 @@ private:
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
-    FetchShaderData fetch_data{};
+    std::optional<FetchShaderData> fetch_data{};
     bool opcode_missing = false;
     u32 pc{};
 };

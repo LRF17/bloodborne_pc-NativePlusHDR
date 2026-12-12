@@ -13,7 +13,7 @@ namespace Shader {
 
 static constexpr u32 NUM_USER_DATA_REGS = 16;
 static constexpr u32 NUM_IMAGES = 64;
-static constexpr u32 NUM_BUFFERS = 56;
+static constexpr u32 NUM_BUFFERS = 40;
 static constexpr u32 NUM_SAMPLERS = 16;
 static constexpr u32 NUM_FMASKS = 8;
 
@@ -26,13 +26,6 @@ struct SharpFetch {
     static constexpr std::size_t N = sizeof(T) / sizeof(u32);
     static_assert(N <= 8);
 
-    enum class Summary : u8 {
-        SingleLoad,
-        MultiLoad,
-        Invalid,
-    };
-
-    Summary summary{Summary::MultiLoad};
     std::array<u32, N> immediates;
     std::array<SharpLocation, N> offsets;
     u8 load_mask;
@@ -42,13 +35,12 @@ struct SharpFetch {
     template <u32 num_dwords = N>
         requires(num_dwords <= N)
     constexpr bool Fetch(const u32* flatbuf, T* out) const {
-        if (summary == Summary::SingleLoad) [[likely]] {
-            std::memcpy(out, flatbuf + offsets[0], num_dwords * sizeof(u32));
-            return true;
-        } else if (summary == Summary::Invalid) [[unlikely]] {
-            return false;
-        }
         u8 mask = load_mask;
+        for (u32 i = 0; i < num_dwords; i++) {
+            if (offsets[i] == UNKNOWN_LOCATION) {
+                return false;
+            }
+        }
         std::array<u32, num_dwords> out_dw;
         for (u32 i = 0; i < num_dwords; i++) {
             out_dw[i] = (mask & 1) ? flatbuf[offsets[i]] : immediates[i];
@@ -64,7 +56,6 @@ enum class SharpFetchPostOp : u8 {
     // For buffers
     BitwiseOrDw1WithImm,
     OffsetByProgramBase,
-    ClearStrideAndBitshiftDw2WithImm,
     // For images,
     ConvertCubeTo2DArray,
     // For samplers
@@ -92,7 +83,6 @@ struct BufferResource {
     bool is_formatted{};
     SharpFetchPostOp post_op{};
     u32 post_op_dw1_mask{};
-    u32 post_op_dw2_shift{};
 
     bool IsSpecial() const noexcept {
         return buffer_type != BufferType::Guest;
@@ -105,9 +95,6 @@ struct BufferResource {
         }
         if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
             reinterpret_cast<u32*>(&buffer)[1] |= post_op_dw1_mask;
-        } else if (post_op == SharpFetchPostOp::ClearStrideAndBitshiftDw2WithImm) {
-            buffer.stride = 0;
-            buffer.num_records <<= post_op_dw2_shift;
         } else if (post_op == SharpFetchPostOp::OffsetByProgramBase) {
             buffer.base_address += info.ProgramBase();
         }
@@ -227,27 +214,30 @@ struct PushData {
     static constexpr u32 YOffsetIndex = 1;
     static constexpr u32 XScaleIndex = 2;
     static constexpr u32 YScaleIndex = 3;
-    static constexpr u32 BufOffsetIndex = 4;
-    /// bbport: members after the three buf_offsets vectors (see spirv_emit_context.cpp)
-    static constexpr u32 MotionParamIndex = BufOffsetIndex + 3;
+    static constexpr u32 UdRegsIndex = 4;
+    static constexpr u32 BufOffsetIndex = UdRegsIndex + NUM_USER_DATA_REGS / 4;
+    static constexpr u32 MotionParamIndex = BufOffsetIndex + NUM_BUFFERS / 16 + 1;
     static constexpr u32 SceneSizeIndex = MotionParamIndex + 1;
 
     float xoffset;
     float yoffset;
     float xscale;
     float yscale;
+    std::array<u32, NUM_USER_DATA_REGS> ud_regs;
     std::array<u8, NUM_BUFFERS> buf_offsets;
     u32 motion_param; ///< bbport: object motion parameter index (0: off)
     u32 scene_size; ///< reduced width | height << 16; zero means native pixel coordinates
-    /// bbport HDR: values for bbport's own shaders of the game's chain (vk_hdr_channel.h), read
-    /// by them only (the recompiled game shaders do not declare it): y the knee (Highlight
-    /// range), z the 16-bit chain probe, w the bloom or Scene grading strength. 0: not set.
-    std::array<u32, 4> bb_hdr;
-    /// bbport HDR, mode 5, tone mapper PsychoV30 (scene), for the composite's delta draw only
-    /// (hdr/bb_composite_hdr.frag), each a float's bits plus one (0: not set): [0] the display's
-    /// peak in units of the game's white (the mode itself), [1] exposure, [2] highlights,
-    /// [3] shadows, [4] contrast, [5] saturation (PsychoV30's own parameters, 1 neutral).
-    std::array<u32, 8> bb_hdr2;
+    /// bbport HDR: values for bbport's own shaders of the game's chain (vk_hdr_channel.h). The
+    /// block is full, so they take the end of ud_regs, for the draws of those shaders only (they
+    /// read no user data; the rasterizer checks that the other stages stay below). Words from
+    /// HdrUdIndex: the knee (Highlight range), the 16-bit chain probe, the bloom or Scene grading
+    /// strength, then for Vanilla+ and PsychoV (scene) six values: the display's peak in units of
+    /// the game's white, exposure, highlights, shadows, contrast, saturation, and the tone mapper's
+    /// word (Vanilla+, PsychoV and its Vanilla+ blend: vk_hdr_channel.h). Floats are their bits
+    /// plus one (0: not set).
+    enum HdrWord : u32 { HdrKnee, HdrProbe, HdrStrength, HdrScene, HdrWords = HdrScene + 7 };
+    static constexpr u32 HdrMode = HdrScene + 6;
+    static constexpr u32 HdrUdIndex = NUM_USER_DATA_REGS - HdrWords;
 
     void AddOffset(u32 binding, u32 offset) {
         ASSERT(offset < 256 && binding < buf_offsets.size());

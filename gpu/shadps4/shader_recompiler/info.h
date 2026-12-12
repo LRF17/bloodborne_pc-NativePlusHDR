@@ -18,6 +18,7 @@
 #include "shader_recompiler/params.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
+#include "bbport_guest_memory.h"
 
 namespace Serialization {
 struct Archive;
@@ -44,6 +45,23 @@ struct InfoPersistent {
     SamplerResourceList samplers;
     FMaskResourceList fmasks;
 
+    struct UserDataMask {
+        void Set(IR::ScalarReg reg) noexcept {
+            mask |= 1 << static_cast<u32>(reg);
+        }
+
+        u32 Index(IR::ScalarReg reg) const noexcept {
+            const u32 reg_mask = (1 << static_cast<u32>(reg)) - 1;
+            return std::popcount(mask & reg_mask);
+        }
+
+        u32 NumRegs() const noexcept {
+            return std::popcount(mask);
+        }
+
+        u32 mask;
+    };
+    UserDataMask ud_mask{};
     u32 fetch_shader_sgpr_base{};
     u32 shared_memory_scratch_size{};
 
@@ -116,7 +134,7 @@ struct Info : InfoPersistent {
     bool has_discard{};
     bool has_image_gather{};
     bool has_image_query{};
-    bool has_flatbuf{};
+    bool has_readconst{};
     bool uses_buffer_atomic_float_min_max{};
     bool uses_image_atomic_float_min_max{};
     bool uses_lane_id{};
@@ -214,14 +232,31 @@ struct Info : InfoPersistent {
             if (VAddr(base) < 0x10000) {
                 return T{};
             }
+            // bbport: a non-null table can be unmapped since the shader was built; a fault
+            // reads as an empty descriptor (from SpartanPort a94665cd).
+            BbGuest::Read(&data, reinterpret_cast<std::uintptr_t>(base + dword_offset),
+                          sizeof(T));
+            return data;
         }
         std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
     }
 
+    void PushUd(Backend::Bindings& bnd, PushData& push) const {
+        const auto ud = UserData();
+        u32 mask = ud_mask.mask;
+        while (mask) {
+            const u32 index = std::countr_zero(mask);
+            ASSERT(bnd.user_data < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
+            mask &= ~(1U << index);
+            push.ud_regs[bnd.user_data++] = ud[index];
+        }
+    }
+
     void AddBindings(Backend::Bindings& bnd) const {
         bnd.buffer += buffers.size();
         bnd.unified += buffers.size() + images.size() + samplers.size();
+        bnd.user_data += ud_mask.NumRegs();
     }
 
     void RefreshFlatBuf() {
@@ -238,9 +273,8 @@ struct Info : InfoPersistent {
         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
                                              static_cast<u32>(tess_consts_dword_offset));
         VAddr tess_constants_addr = buf.base_address;
-        memcpy(&tess_constants,
-               reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
-               sizeof(tess_constants));
+        // bbport: a stale or null buffer reads as zeroed constants (from SpartanPort a94665cd).
+        BbGuest::Read(&tess_constants, tess_constants_addr, sizeof(tess_constants));
     }
 
     void Serialize(Serialization::Archive& ar) const;

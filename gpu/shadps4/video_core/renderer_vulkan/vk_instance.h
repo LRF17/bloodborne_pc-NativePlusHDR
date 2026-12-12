@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/fsr_support_cache.h"
 
 #define TRACY_VK_USE_SYMBOL_TABLE
 #include <tracy/TracyVulkan.hpp>
@@ -23,6 +24,14 @@ namespace Vulkan {
 /// bbport: an allocation the VRAM budget refused, made past it instead (system memory if need
 /// be). Logged once per kind ("image", "buffer").
 void NoteOverBudget(const char* what);
+
+/// bbport: the shading rate of the game's screen-space reflection pass (vk_graphics_pipeline.cpp);
+/// {1, 1} = every pixel.
+vk::Extent2D ReflectionShadingRate();
+inline bool ReflectionShadingRateWanted() {
+    const vk::Extent2D rate = ReflectionShadingRate();
+    return rate.width > 1 || rate.height > 1;
+}
 
 class Instance {
 public:
@@ -98,6 +107,12 @@ public:
         return present_queue;
     }
 
+    /// bbport: a second queue of the graphics family for buffer readbacks (BufferCache), or
+    /// null where the family has no spare queue (BB_READBACK_QUEUE=0: none).
+    vk::Queue GetReadbackQueue() const {
+        return readback_queue;
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
@@ -137,16 +152,18 @@ public:
         return vk12_features.shaderInt8;
     }
 
+    /// bbport: prints the driver's fault report after a device loss (VK_EXT_device_fault), once.
+    void ReportDeviceLost(const char* where) const;
+
+    /// Returns true if VK_KHR_maintenance5 is supported
     bool IsMaintenance5Supported() const {
         return maintenance_5;
     }
 
+    /// Returns true if VK_KHR_maintenance6 is supported
     bool IsMaintenance6Supported() const {
         return maintenance_6;
     }
-
-    /// bbport: prints the driver's fault report after a device loss (VK_EXT_device_fault), once.
-    void ReportDeviceLost(const char* where) const;
 
     /// Returns true if VK_KHR_maintenance8 is supported
     bool IsMaintenance8Supported() const {
@@ -306,12 +323,60 @@ public:
 
     /// bbport: FSR 4.1.1 (INT8 model passes and VK_VALVE_shader_mixed_float_dot_product).
     bool IsFsr411Supported() const {
-        return IsFsr4Int8Supported() && mixed_float_dot_product;
+#ifdef _WIN32
+        return fsr4vk || (native_fsr411 && native_fsr411_async);
+#else
+        return native_fsr411 || fsr4vk || (IsFsr4Int8Supported() && mixed_float_dot_product);
+#endif
     }
+    const char* Fsr411Problem() const { return fsr411_problem.empty() ? nullptr : fsr411_problem.c_str(); }
+    const char* NativeFsr411Problem() const { return native_fsr411_problem.empty() ? nullptr : native_fsr411_problem.c_str(); }
+    bool IsFsr411NativeSupported() const { return native_fsr411; }
+    bool IsFsr411AsyncSupported() const { return native_fsr411_async; }
+    int Fsr411NativeStatus() const { return native_fsr411_status; }
+    int FsrDx12InteropStatus() const { return fsr_dx12_interop_status; }
+    int Fsr4VkStatus() const { return fsr4vk_status; }
+    bool IsFsr412VulkanDeviceReady() const { return fsr412_vulkan_device_ready; }
+    FsrSupportCache& Fsr412SupportCache() const { return fsr412_support_cache; }
+    bool IsFg401InteropSupported() const { return fg401_interop; }
+    bool IsFsr4VkSupported() const { return fsr4vk; }
+    bool IsRobustBufferAccessEnabled() const { return features.robustBufferAccess; }
 
     /// VK_KHR_shader_clock is supported.
     bool IsShaderSubgroupClockSupported() const {
         return shader_clock && shader_clock_features.shaderSubgroupClock;
+    }
+
+    /// bbport: VK_KHR_present_id is enabled (present ids for the latency markers).
+    bool IsPresentIdEnabled() const {
+        return present_id;
+    }
+
+    /// bbport: a pipeline may shade blocks of pixels once (VK_KHR_fragment_shading_rate,
+    /// pipelineFragmentShadingRate); enabled only when the reflection pass asks for it
+    /// (vk_graphics_pipeline.cpp ReflectionShadingRate).
+    bool IsPipelineShadingRateEnabled() const {
+        return pipeline_shading_rate;
+    }
+
+    /// bbport: NVIDIA Reflex (VK_NV_low_latency2) is enabled.
+    bool IsNvLowLatencyEnabled() const {
+        return nv_low_latency;
+    }
+
+    /// bbport: AMD Anti-Lag 2 (VK_AMD_anti_lag) is enabled.
+    bool IsAmdAntiLagEnabled() const {
+        return amd_anti_lag;
+    }
+
+    /// bbport: GPU checkpoints (vk_checkpoints.cpp): NVIDIA's diagnostic checkpoints are enabled.
+    bool HasNvCheckpoints() const {
+        return nv_checkpoints;
+    }
+
+    /// bbport: GPU checkpoints: AMD's buffer markers are enabled.
+    bool HasAmdBufferMarker() const {
+        return amd_buffer_marker;
     }
 
     /// Returns the vendor ID of the physical device
@@ -357,6 +422,23 @@ public:
     /// Returns if the device is an integrated GPU.
     bool IsIntegrated() const {
         return properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+    }
+
+    /// bbport: not a discrete card, or one with under 7 GiB of video memory (4 and 6 GB cards,
+    /// the launcher's low-VRAM profile). Staging and upload changes made for bigger cards keep
+    /// their earlier behaviour on these.
+    bool IsSmallGpu() const {
+        if (properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+            return true;
+        }
+        u64 vram = 0;
+        for (u32 i = 0; i < memory_properties.memoryHeapCount; ++i) {
+            const auto& heap = memory_properties.memoryHeaps[i];
+            if ((heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && heap.size > vram) {
+                vram = heap.size;
+            }
+        }
+        return vram < (7ull << 30);
     }
 
     /// Returns the pipeline cache unique identifier
@@ -488,11 +570,6 @@ public:
         return image_view_min_lod;
     }
 
-    /// Returns whether shaderStorageImageMultisample is supported.
-    bool IsMultisampleStorageImageSupported() const {
-        return features.shaderStorageImageMultisample;
-    }
-
     /// Returns whether the device can report memory usage.
     bool CanReportMemoryUsage() const {
         return supports_memory_budget;
@@ -505,6 +582,10 @@ public:
     /// (VK_EXT_memory_budget: what this process can use now, other processes included).
     [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
 
+    /// bbport: both at once. The collector reads them every pass, and each read is a driver round
+    /// trip.
+    void GetDeviceMemoryStats(u64& usage, u64& budget) const;
+
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;
@@ -516,7 +597,7 @@ public:
 private:
     Instance(const Frontend::WindowSystemInfo&, s32, bool, bool);
     /// Creates the logical device opportunistically enabling extensions
-    bool CreateDevice();
+    bool CreateDevice(bool presentation);
 
     /// Creates the VMA allocator handle
     void CreateAllocator();
@@ -557,6 +638,8 @@ private:
     VmaAllocator allocator{};
     vk::Queue present_queue;
     vk::Queue graphics_queue;
+    vk::Queue readback_queue;
+    u32 readback_queue_index = 0;
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
@@ -589,8 +672,23 @@ private:
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};
+    bool pipeline_shading_rate{};
+    bool present_id{};
+    bool nv_low_latency{};
+    bool amd_anti_lag{};
+    bool nv_checkpoints{};
+    bool amd_buffer_marker{};
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
+    bool fsr4vk{};
+    std::string fsr411_problem;
+    std::string native_fsr411_problem;
+    bool fg401_interop{};
+    bool native_fsr411_async{};
+    bool native_fsr411{}; // Windows: AMD's DX12 runtime through shared GPU memory
+    int native_fsr411_status{5}, fsr_dx12_interop_status{5}, fsr4vk_status{5};
+    bool fsr412_vulkan_device_ready{};
+    mutable FsrSupportCache fsr412_support_cache;
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};

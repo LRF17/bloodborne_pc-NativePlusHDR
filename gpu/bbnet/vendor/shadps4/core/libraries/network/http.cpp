@@ -6,9 +6,11 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -31,6 +33,7 @@
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/network/http.h"
+#include "windows_trust.h"
 #include "http_error.h"
 
 #if __has_include(<httplib.h>)
@@ -365,10 +368,6 @@ static const HostOverrideState& GetHostOverrideState() {
     return s;
 }
 
-// bbport: The Hunter's Dream backend (gpu/bbnet/thd).
-extern "C" bool bbthd_enabled();
-extern "C" void bbthd_add_game_headers(std::vector<std::pair<std::string, std::string>>* headers);
-
 bool ApplyHostOverride(std::string& scheme, std::string& host, u16& port, bool& is_secure) {
     const auto& state = GetHostOverrideState();
     if (state.entries.empty()) {
@@ -452,8 +451,13 @@ struct SendRequestPlan {
     int ctx_id = 0;
 };
 
-// Extract the path-and-query portion from a full URL
+// Extract the path-and-query portion from a full URL or an origin-form target.
 static std::string ExtractPathFromUrl(const std::string& url) {
+    // bbport: Bloodborne also supplies paths such as /bb-eu/ss.info directly.
+    if (!url.empty() && url.front() == '/') {
+        return url;
+    }
+
     auto scheme_end = url.find("://");
     if (scheme_end == std::string::npos) {
         return "/";
@@ -779,6 +783,95 @@ static std::optional<std::vector<u8>> InflateGzipBody(const std::string& compres
     return out;
 }
 
+#ifdef ORBIS_HTTP_WITH_HTTPLIB
+// bbport (2026-11-02): connections to a server are kept open and reused, as the PS4's HTTP library
+// does. Every call made a new connection (TCP, and TLS for https): two round trips or more for
+// each one. Far from the server (Brazil to France, ~235 ms) the game froze ~470 ms on the calls
+// it waits for, once a minute (the emergency notice, the ghost upload). A client is taken out of
+// the pool for one request and put back only when the request worked; one key per server and
+// certificate choice.
+struct HttpClientPool {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::vector<std::unique_ptr<httplib::Client>>> idle;
+};
+static HttpClientPool g_client_pool;
+constexpr size_t kIdleClientsPerKey = 4;
+
+// bbport (2026-11-08): BB_HOST_ROUTES="host=address,host=address" (the launcher's Russia route):
+// the connection to such a host goes to that address, a relay that forwards it to the server,
+// while the TLS name, its certificate check and the Host header stay the host's. For players whose
+// network blocks the server's own address.
+static const std::map<std::string, std::string>& HostRoutes() {
+    static const std::map<std::string, std::string> routes = [] {
+        std::map<std::string, std::string> parsed;
+        const char* text = std::getenv("BB_HOST_ROUTES");
+        std::string_view rest = text ? text : "";
+        while (!rest.empty()) {
+            const size_t end = rest.find(',');
+            const std::string_view item = rest.substr(0, end);
+            rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
+            const size_t equals = item.find('=');
+            if (equals != std::string_view::npos && equals > 0 && equals + 1 < item.size()) {
+                parsed.emplace(std::string{item.substr(0, equals)},
+                               std::string{item.substr(equals + 1)});
+            }
+        }
+        for (const auto& [host, address] : parsed) {
+            LOG_INFO(Lib_Http, "HTTP: {} goes through {}", host, address);
+        }
+        return parsed;
+    }();
+    return routes;
+}
+
+class PooledHttpClient {
+public:
+    PooledHttpClient(std::string key, const std::string& base_url) : key_(std::move(key)) {
+        {
+            std::scoped_lock lock{g_client_pool.mutex};
+            auto& list = g_client_pool.idle[key_];
+            if (!list.empty()) {
+                client_ = std::move(list.back());
+                list.pop_back();
+                reused_ = true;
+            }
+        }
+        if (!client_) {
+            client_ = std::make_unique<httplib::Client>(base_url);
+            if (!HostRoutes().empty()) {
+                client_->set_hostname_addr_map(HostRoutes());
+            }
+        }
+        client_->set_keep_alive(true);
+    }
+    ~PooledHttpClient() {
+        if (!worked_ || !client_) {
+            return; // a failed connection is not reused
+        }
+        std::scoped_lock lock{g_client_pool.mutex};
+        auto& list = g_client_pool.idle[key_];
+        if (list.size() < kIdleClientsPerKey) {
+            list.push_back(std::move(client_));
+        }
+    }
+    httplib::Client& operator*() {
+        return *client_;
+    }
+    bool reused() const {
+        return reused_;
+    }
+    void worked() {
+        worked_ = true;
+    }
+
+private:
+    std::string key_;
+    std::unique_ptr<httplib::Client> client_;
+    bool reused_ = false;
+    bool worked_ = false;
+};
+#endif
+
 static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_res,
                               u32& out_event_bits) {
     out_event_bits = 0;
@@ -859,7 +952,10 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
             (plan.scheme == "http" && plan.port != 80)) {
             base_url += ":" + std::to_string(plan.port);
         }
-        httplib::Client cli(base_url);
+        PooledHttpClient pooled(base_url + "|" + std::to_string(plan.settings.ssl_flags) + "|" +
+                                    (plan.ctx_has_loaded_certs ? "1" : "0"),
+                                base_url);
+        httplib::Client& cli = *pooled;
         cli.set_connection_timeout(pick_timeout_seconds(plan.settings.connect_timeout_us, 30));
         cli.set_read_timeout(pick_timeout_seconds(plan.settings.recv_timeout_us, 120));
         cli.set_write_timeout(pick_timeout_seconds(plan.settings.send_timeout_us, 120));
@@ -890,6 +986,9 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
                          plan.scheme, plan.host);
             }
             cli.enable_server_certificate_verification(verify_server);
+            if (verify_server && !pooled.reused()) {
+                bbnet::TrustWindowsRoots(cli, base_url); // a reused client has them already
+            }
             if (config_disabled_verify) {
                 LOG_INFO(Lib_Http, "{}://{}: server cert verification disabled by configuration",
                          plan.scheme, plan.host);
@@ -950,6 +1049,7 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
             SynthesizeTransportFailureResponse(out_res);
             return TranslateHttplibError(result.error());
         }
+        pooled.worked(); // the connection can serve the next call
 
         // Populate response (overwrites any prior-iteration 3xx).
         out_res.status_code = result->status;
@@ -1402,6 +1502,27 @@ int PS4_SYSV_ABI sceHttpCreateConnectionWithURL(int tmplId, const char* url, boo
         return ORBIS_HTTP_ERROR_INVALID_URL;
     }
 
+    // bbport: the region unlock patch sets the game's region to 5, the only value that unlocks
+    // the Chinese text (1 to 4 keep the language list as it is), and that same value indexes the
+    // server URL table (jp, us, eu, asia): it has no fifth entry, so this URL is always empty and
+    // online play never starts ("Unable to obtain Bloodborne server information"). Forcing the
+    // lookup to region 2 would take the language with it, so the substitution belongs here: the
+    // host overrides written by run.py still send the EU host to the community server, and
+    // BB_SERVER_INFO_URL replaces the fallback (0 disables it).
+    std::string url_fallback;
+    if (*url == '\0' || std::strstr(url, "://") == nullptr) {
+        const char* configured = std::getenv("BB_SERVER_INFO_URL");
+        if (configured == nullptr) {
+            configured = "https://ss4.scej-network.jp:20443/bb-eu/ss.info";
+        }
+        if (std::strcmp(configured, "0") != 0) {
+            LOG_WARNING(Lib_Http, "URL '{}' has no scheme (region unlock?); using '{}'", url,
+                        configured);
+            url_fallback = configured;
+            url = url_fallback.c_str();
+        }
+    }
+
     u64 required = 0;
     int parse_ret = sceHttpUriParse(nullptr, url, nullptr, &required, 0);
     if (parse_ret < 0) {
@@ -1524,7 +1645,10 @@ int PS4_SYSV_ABI sceHttpCreateRequestWithURL(int connId, s32 method, const char*
     auto req = std::make_shared<HttpRequest>();
     req->conn_id = connId;
     req->method = method;
-    req->url = url;
+    // bbport: Bloodborne passes an empty request URL after creating a connection with
+    // the full URL. Keep that connection's path and query; using an empty URL
+    // here makes SendRequest request '/' instead (ss.info then returns 404).
+    req->url = url[0] ? url : conn_it->second.url;
     req->content_length = contentLength;
     req->settings = conn_it->second.settings;
     req->epoll_id = conn_it->second.epoll_id;
@@ -1759,10 +1883,6 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
             plan.headers.emplace_back("User-Agent", !tmpl_user_agent.empty()
                                                         ? tmpl_user_agent
                                                         : BuildLibhttpUserAgent(""));
-        }
-        // bbport: The Hunter's Dream binds the game's requests to the account and its ruleset.
-        if (bbthd_enabled()) {
-            bbthd_add_game_headers(&plan.headers);
         }
         // Pull Content-Type out of headers
         for (const auto& [k, v] : plan.headers) {

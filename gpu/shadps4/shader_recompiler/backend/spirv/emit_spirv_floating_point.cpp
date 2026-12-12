@@ -39,38 +39,67 @@ Id EmitFPFma64(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
     return Decorate(ctx, inst, ctx.OpFma(ctx.F64[1], a, b, c));
 }
 
+// bbport: GCN's float rules (Profile::gcn_float_rules). The hardware's V_MIN/V_MAX return the
+// other operand when one is NaN, as SPIR-V's NMin/NMax; FMin/FMax, and the AMD trinary
+// instructions, leave that result undefined, and a NaN that a game's shader expected to vanish
+// in a min or max went on into lighting and reflections instead.
+static Id Min(EmitContext& ctx, Id type, Id a, Id b) {
+    return ctx.profile.gcn_float_rules ? ctx.OpNMin(type, a, b) : ctx.OpFMin(type, a, b);
+}
+
+static Id Max(EmitContext& ctx, Id type, Id a, Id b) {
+    return ctx.profile.gcn_float_rules ? ctx.OpNMax(type, a, b) : ctx.OpFMax(type, a, b);
+}
+
 Id EmitFPMax32(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpFMax(ctx.F32[1], a, b);
+    return Max(ctx, ctx.F32[1], a, b);
 }
 
 Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpFMax(ctx.F64[1], a, b);
+    return Max(ctx, ctx.F64[1], a, b);
 }
 
 Id EmitFPMin32(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpFMin(ctx.F32[1], a, b);
+    return Min(ctx, ctx.F32[1], a, b);
 }
 
 Id EmitFPMin64(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpFMin(ctx.F64[1], a, b);
+    return Min(ctx, ctx.F64[1], a, b);
 }
 
 Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    return ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c));
+    if (ctx.profile.supports_trinary_minmax && !ctx.profile.gcn_float_rules) {
+        return ctx.OpFMin3AMD(ctx.F32[1], a, b, c);
+    }
+    return Min(ctx, ctx.F32[1], a, Min(ctx, ctx.F32[1], b, c));
 }
 
 Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    return ctx.OpNMax(ctx.F32[1], a, ctx.OpNMax(ctx.F32[1], b, c));
+    if (ctx.profile.supports_trinary_minmax && !ctx.profile.gcn_float_rules) {
+        return ctx.OpFMax3AMD(ctx.F32[1], a, b, c);
+    }
+    return Max(ctx, ctx.F32[1], a, Max(ctx, ctx.F32[1], b, c));
 }
 
 Id EmitFPMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    const Id is_nan{ctx.OpLogicalOr(
-        ctx.U1[1], ctx.OpIsNan(ctx.U1[1], a),
-        ctx.OpLogicalOr(ctx.U1[1], ctx.OpIsNan(ctx.U1[1], b), ctx.OpIsNan(ctx.U1[1], c)))};
-    const Id mmx{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
-    const Id med3{ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), mmx)};
-    const Id min3{ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c))};
-    return ctx.OpSelect(ctx.F32[1], is_nan, min3, med3);
+    const Id type{ctx.F32[1]};
+    Id median;
+    if (ctx.profile.supports_trinary_minmax) {
+        median = ctx.OpFMid3AMD(type, a, b, c);
+    } else {
+        const Id mmx{ctx.OpFMin(type, ctx.OpFMax(type, a, b), c)};
+        median = ctx.OpFMax(type, ctx.OpFMin(type, a, b), mmx);
+    }
+    if (!ctx.profile.gcn_float_rules) {
+        return median;
+    }
+    // bbport: V_MED3_F32 gives MIN3 of its sources as soon as one of them is NaN; the median
+    // above stands only for three numbers. One NaN test of the three as a vector.
+    const std::array<Id, 3> sources{a, b, c};
+    const Id any_nan{
+        ctx.OpAny(ctx.U1[1], ctx.OpIsNan(ctx.U1[3], ctx.OpCompositeConstruct(ctx.F32[3], sources)))};
+    const Id min3{ctx.OpNMin(type, a, ctx.OpNMin(type, b, c))};
+    return ctx.OpSelect(type, any_nan, min3, median);
 }
 
 Id EmitFPMul32(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
@@ -141,14 +170,23 @@ Id EmitFPSqrt(EmitContext& ctx, Id value) {
     return ctx.OpSqrt(ctx.F32[1], value);
 }
 
+// bbport: the clamp output modifier. GCN clamps NaN to 0 (the DX10_CLAMP mode, which the
+// shaders of this game run with); FClamp's result for NaN is undefined, NClamp's is the lower
+// bound (NMax(NaN, 0) is 0).
+static Id Saturate(EmitContext& ctx, Id type, Id value, Id zero, Id one) {
+    if (ctx.profile.gcn_float_rules) {
+        return ctx.OpNClamp(type, value, zero, one);
+    }
+    return ctx.OpFClamp(type, value, zero, one);
+}
+
 Id EmitFPSaturate32(EmitContext& ctx, Id value) {
-    return ctx.OpNClamp(ctx.F32[1], value, ctx.f32_zero_value, ctx.f32_one_value);
+    return Saturate(ctx, ctx.F32[1], value, ctx.ConstF32(f32{0.0}), ctx.ConstF32(f32{1.0}));
 }
 
 Id EmitFPSaturate64(EmitContext& ctx, Id value) {
-    const Id zero{ctx.Constant(ctx.F64[1], f64{0.0})};
-    const Id one{ctx.Constant(ctx.F64[1], f64{1.0})};
-    return ctx.OpNClamp(ctx.F64[1], value, zero, one);
+    return Saturate(ctx, ctx.F64[1], value, ctx.Constant(ctx.F64[1], f64{0.0}),
+                    ctx.Constant(ctx.F64[1], f64{1.0}));
 }
 
 Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value) {

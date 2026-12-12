@@ -3,7 +3,7 @@
 //
 // bbport HDR, mode 5 (the 16-bit chain, docs/HDR.md): replaces the game's PointSampleColor1
 // (f7229091), a plain copy with the channel swap, for the chain probe of the in-game menu: with
-// probe 5 (bb_hdr.z, set by bbport for this draw), magenta where the copied image is above the
+// probe 5 (bb_probe, set by bbport for this draw), magenta where the copied image is above the
 // game's white. Otherwise the same copy. The names are the recompiled shader's:
 // vk_hdr_channel.cpp copies its bindings and locations onto these.
 
@@ -11,18 +11,22 @@
 #extension GL_EXT_fragment_shader_barycentric : require
 
 // The recompiler's push constants (shader_recompiler/resource.h, PushData) at the C++ struct's
-// offsets (checked in vk_rasterizer.cpp); bb_hdr is bbport's, set per draw (vk_rasterizer.cpp).
+// offsets (checked in vk_rasterizer.cpp); bb_* are bbport's, set per draw (vk_rasterizer.cpp).
 layout(push_constant, std430) uniform AuxData {
     layout(offset = 0) float xoffset;
     layout(offset = 4) float yoffset;
     layout(offset = 8) float xscale;
     layout(offset = 12) float yscale;
-    layout(offset = 16) uvec4 buf_offsets0;
-    layout(offset = 32) uvec4 buf_offsets1;
-    layout(offset = 48) uvec2 buf_offsets2;
-    layout(offset = 72) uint motion_param;
-    layout(offset = 76) uint scene_size;
-    layout(offset = 80) uvec4 bb_hdr;
+    // bbport's HDR values, in the unused end of the user data registers (PushData::HdrUdIndex),
+    // each set per draw (vk_rasterizer.cpp). Floats: their bits plus one, 0: not set.
+    layout(offset = 40) uint bb_knee;
+    layout(offset = 44) uint bb_probe;
+    layout(offset = 48) uint bb_strength;
+    layout(offset = 80) uvec4 buf_offsets0;
+    layout(offset = 96) uvec4 buf_offsets1;
+    layout(offset = 112) uvec2 buf_offsets2;
+    layout(offset = 120) uint motion_param;
+    layout(offset = 124) uint scene_size;
 } push_data;
 
 layout(set = 0, binding = 0) uniform texture2D fs_img0;
@@ -40,7 +44,7 @@ void main() {
                    fma(dy2, gl_BaryCoordEXT.z, fma(dy1, gl_BaryCoordEXT.y, fs_in_attr0_p[0].y)));
     vec4 c = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
     frag_color0 = vec4(c.zyx, c.w);
-    if (push_data.bb_hdr.z == 5u && max(max(c.x, c.y), c.z) > 1.001) {
+    if (push_data.bb_probe == 5u && max(max(c.x, c.y), c.z) > 1.001) {
         frag_color0 = vec4(1.0, 0.0, 1.0, c.w);
     }
 }

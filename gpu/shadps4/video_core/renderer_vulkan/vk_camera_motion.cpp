@@ -152,6 +152,13 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
 
 CameraMotion::~CameraMotion() = default;
 
+bool CameraMotion::WorldCamera(std::array<float,12>& inverse_view) const noexcept {
+    if(!current.valid) return false;
+    for(float v:current.inv_view) if(!std::isfinite(v)) return false;
+    inverse_view=current.inv_view;
+    return true;
+}
+
 float CameraMotion::VerticalFov() const noexcept {
     return 2.0f * std::atan(1.0f / current.proj[1]);
 }
@@ -227,8 +234,8 @@ std::array<std::array<float, 4>, 3> CameraMotion::TaaDepthParameters() const noe
             {transform[8], transform[9], transform[10], transform[11]}};
 }
 
-vk::ImageView CameraMotion::ObjectMotionView() const noexcept {
-    return object_motion && object_motion->Enabled() ? object_motion->View() : vk::ImageView{};
+vk::ImageView CameraMotion::ObjectMotionView(u32 width, u32 height) const noexcept {
+    return object_motion ? object_motion->CurrentView(width, height) : vk::ImageView{};
 }
 
 vk::Image CameraMotion::ObjectMotionImage(u32 width, u32 height) const noexcept {

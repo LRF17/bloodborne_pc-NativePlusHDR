@@ -41,18 +41,17 @@ layout(set = 0, binding = 0, std430) readonly buffer ssbo_1 {
 } ssbo_1_1;
 
 // The recompiler's push constants (shader_recompiler/resource.h, PushData) at the C++ struct's
-// offsets (checked in vk_rasterizer.cpp); bb_hdr is bbport's, set per draw (vk_rasterizer.cpp).
+// offsets (checked in vk_rasterizer.cpp); bb_* are bbport's, set per draw (vk_rasterizer.cpp).
 layout(push_constant, std430) uniform AuxData {
     layout(offset = 0) float xoffset;
     layout(offset = 4) float yoffset;
     layout(offset = 8) float xscale;
     layout(offset = 12) float yscale;
-    layout(offset = 16) uvec4 buf_offsets0;
-    layout(offset = 32) uvec4 buf_offsets1;
-    layout(offset = 48) uvec2 buf_offsets2;
-    layout(offset = 72) uint motion_param;
-    layout(offset = 76) uint scene_size;
-    layout(offset = 80) uvec4 bb_hdr;
+    layout(offset = 80) uvec4 buf_offsets0;
+    layout(offset = 96) uvec4 buf_offsets1;
+    layout(offset = 112) uvec2 buf_offsets2;
+    layout(offset = 120) uint motion_param;
+    layout(offset = 124) uint scene_size;
 } push_data;
 
 layout(set = 0, binding = 1) uniform texture2D fs_img0; // exposure tint, 1x1
