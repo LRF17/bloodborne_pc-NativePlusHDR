@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
+#include "bbport_settings.h"
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
@@ -12,12 +17,67 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_motion_parameters.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
 
 using Shader::Backend::SPIRV::AuxShaderType;
+
+// bbport: the game's screen-space reflections (bbport.ini effect_ssr: a community patch turns on
+// FromSoftware's unfinished effect) march a fixed number of steps (its constants, dword 72) for
+// every pixel of a target half the scene's size, and the march costs more per pixel the larger
+// the scene: on an RTX 5080 the pass took 0.83 ms at a 1080p scene, 1.68 ms at 1440p and 5.0 ms
+// at 4K, most of the frame-rate loss SSR is known for (2026-11-13). The pass then shades blocks of
+// pixels once (VK_KHR_fragment_shading_rate): with SSR on, by the scene's size at start
+// (BB_RENDER_RES, run.py's startup patch), 2x2 from 6 megapixels (a 4K scene's pass shades as
+// often as a 1080p scene's: 82-84 FPS instead of 61-63 in Cathedral Ward on that card, SSR off
+// 96), 2x1 from 3 megapixels (1440p, 3440x1440), every pixel below. BB_SSR_SHADING_RATE=2x2,
+// 2x1, 1x2 or 1x1 (every pixel) chooses instead.
+constexpr u64 ReflectionFragmentShader = 0x6c2323c2;
+
+vk::Extent2D ReflectionShadingRate() {
+    static const vk::Extent2D rate = [] {
+        const char* env = std::getenv("BB_SSR_SHADING_RATE");
+        const std::string_view text = env ? env : "auto";
+        if (text == "2x2") {
+            return vk::Extent2D{2, 2};
+        }
+        if (text == "2x1") {
+            return vk::Extent2D{2, 1};
+        }
+        if (text == "1x2") {
+            return vk::Extent2D{1, 2};
+        }
+        if (text != "auto") {
+            return vk::Extent2D{1, 1};
+        }
+        const auto& settings = BbSettings::Get();
+        bool ssr = false;
+        for (int e = 0; e < BbSettings::EffectCount; ++e) {
+            if (std::string_view{BbSettings::Effects[e].key} == "effect_ssr") {
+                ssr = settings.startup_effects[e];
+            }
+        }
+        const char* scene = std::getenv("BB_RENDER_RES");
+        int width = 0, height = 0;
+        if (!ssr || !scene || std::sscanf(scene, "%dx%d", &width, &height) != 2) {
+            return vk::Extent2D{1, 1};
+        }
+        const double pixels = double(width) * double(height);
+        const vk::Extent2D chosen = pixels >= 6.0e6   ? vk::Extent2D{2, 2}
+                                    : pixels >= 3.0e6 ? vk::Extent2D{2, 1}
+                                                      : vk::Extent2D{1, 1};
+        if (chosen.width > 1) {
+            std::printf("Reflections (SSR): scene %dx%d, the reflection pass shades %ux%u pixel "
+                        "blocks once (BB_SSR_SHADING_RATE=1x1: every pixel)\n",
+                        width, height, chosen.width, chosen.height);
+        }
+        return chosen;
+    }();
+    return rate;
+}
 
 static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eFragment,
@@ -28,20 +88,35 @@ static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eCompute,
 };
 
+// bbport: whether the vertex stage hands its clip distances to the fragment stage, at output
+// location 0 (the profile emulates them there: SPIR-V emitter, DefineVertexBlock/DefineOutputs).
+// The emitter's own test, so the answer always matches the compiled vertex shader. Without a
+// pixel shader the pipeline then needs the discard shader; the fragment runtime info it was
+// read from before belonged to whichever draw last had a pixel shader, and is empty when
+// preloading, so the discard shader went missing (geometry past the clip planes drawn) or read
+// a location the vertex shader filled with something else (pixels cut out at random).
+static bool VertexStageEmulatesClipDistances(const Shader::Info* vs,
+                                             const Shader::Profile& profile) {
+    return vs && profile.needs_clip_distance_emulation &&
+           vs->hw_stage == Shader::HwStage::Vertex &&
+           vs->stores.GetAny(Shader::IR::Attribute::ClipDistance);
+}
+
 GraphicsPipeline::GraphicsPipeline(
     const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
     const Shader::Profile& profile, const GraphicsPipelineKey& key_,
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
-    const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
-    SerializationSupport& sdata, bool preloading)
-    : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
-    if (fetch_shader_) {
-        fetch_shader = *fetch_shader_;
-    }
-
+    std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    bool deferred)
+    : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
+      fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
+    for (size_t i = 0; i < std::min(modules.size(), stage_modules.size()); ++i) {
+        stage_modules[i] = modules[i];
+    }
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
@@ -51,10 +126,14 @@ GraphicsPipeline::GraphicsPipeline(
         .size = sizeof(Shader::PushData),
     };
 
-    const vk::DescriptorSetLayout set_layout = *desc_layout;
+    std::array<vk::DescriptorSetLayout, 2> set_layouts{*desc_layout, {}};
+    if (key.motion_vectors && Shader::MotionVectors::storage_buffers) {
+        motion_param_layout = CreateMotionParameterLayout(device);
+        set_layouts[1] = *motion_param_layout;
+    }
     const vk::PipelineLayoutCreateInfo layout_info = {
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set_layout,
+        .setLayoutCount = motion_param_layout ? 2U : 1U,
+        .pSetLayouts = set_layouts.data(),
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &push_constants,
     };
@@ -72,6 +151,59 @@ GraphicsPipeline::GraphicsPipeline(
                             guest_buffers, vs_info.step_rate_0, vs_info.step_rate_1);
         }
     }
+
+    const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
+    const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const bool clip_discard =
+        !infos[u32(Shader::SwStage::Fragment)] &&
+        VertexStageEmulatesClipDistances(infos[u32(Shader::SwStage::Vertex)], profile);
+    if (!preloading) {
+        const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+        sdata.multisampling = {
+            .rasterizationSamples = LiverpoolToVK::NumSamples(
+                key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
+            .sampleShadingEnable =
+                fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
+        };
+        if (is_rect_list || is_quad_list) {
+            if (!infos[u32(Shader::SwStage::TessellationControl)]) {
+                sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
+                    is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS,
+                    fs_info);
+            }
+            if (!infos[u32(Shader::SwStage::TessellationEval)]) {
+                sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
+                    AuxShaderType::PassthroughTES, fs_info);
+            }
+        }
+    }
+    // bbport: preloaded pipelines too. The discard shader is not saved; LoadPipelineStage
+    // restores the vertex stage's runtime info, whose output map it is made from.
+    if (clip_discard) {
+        const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
+        sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
+    }
+
+    if (deferred) {
+        deferred_build = std::make_unique<DeferredBuild>(pipeline_cache, sdata, clip_discard);
+        built.store(false, std::memory_order_release);
+        return;
+    }
+    Build(pipeline_cache, sdata, clip_discard);
+}
+
+void GraphicsPipeline::BuildDeferred() {
+    if (deferred_build) {
+        Build(deferred_build->pipeline_cache, deferred_build->sdata, deferred_build->clip_discard);
+        deferred_build.reset();
+    }
+    built.store(true, std::memory_order_release);
+}
+
+void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const SerializationSupport& sdata,
+                             bool clip_discard) {
+    const vk::Device device = instance.GetDevice();
+    const auto debug_str = GetDebugString();
 
     const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
         .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
@@ -122,16 +254,6 @@ GraphicsPipeline::GraphicsPipeline(
         raster_chain.unlink<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
     }
 
-    if (!preloading) {
-        const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
-        sdata.multisampling = {
-            .rasterizationSamples = LiverpoolToVK::NumSamples(
-                key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
-            .sampleShadingEnable =
-                fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
-        };
-    }
-
     const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control = {
         .negativeOneToOne = key.clip_space == AmdGpu::ClipSpace::MinusWToW,
     };
@@ -170,37 +292,49 @@ GraphicsPipeline::GraphicsPipeline(
         .pDynamicStates = dynamic_states.data(),
     };
 
+    // bbport: the motion buffers' addresses for the BDA motion vertex shaders (their
+    // specialization constants, MotionVectors::ParamsSpecId).
+    const std::array<u64, 2> motion_addresses{Shader::MotionVectors::params_address,
+                                              Shader::MotionVectors::positions_address};
+    const std::array<vk::SpecializationMapEntry, 2> motion_entries{{
+        {Shader::MotionVectors::ParamsSpecId, 0, sizeof(u64)},
+        {Shader::MotionVectors::PositionsSpecId, sizeof(u64), sizeof(u64)},
+    }};
+    const vk::SpecializationInfo motion_spec{
+        .mapEntryCount = u32(motion_entries.size()),
+        .pMapEntries = motion_entries.data(),
+        .dataSize = sizeof(motion_addresses),
+        .pData = motion_addresses.data(),
+    };
+    const bool motion_bda = key.motion_vectors && !Shader::MotionVectors::storage_buffers;
+
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
         shader_stages;
     auto stage = u32(Shader::SwStage::Vertex);
-    if (infos[stage]) {
+    if (stages[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eVertex,
-            .module = modules[stage],
+            .module = stage_modules[stage],
             .pName = "main",
+            .pSpecializationInfo = motion_bda ? &motion_spec : nullptr,
         });
     }
     stage = u32(Shader::SwStage::Geometry);
-    if (infos[stage]) {
+    if (stages[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eGeometry,
-            .module = modules[stage],
+            .module = stage_modules[stage],
             .pName = "main",
         });
     }
     stage = u32(Shader::SwStage::TessellationControl);
-    if (infos[stage]) {
+    if (stages[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = modules[stage],
+            .module = stage_modules[stage],
             .pName = "main",
         });
     } else if (is_rect_list || is_quad_list) {
-        const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
-        if (!preloading) {
-            const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
-            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
-        }
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
             .module = CompileSPV(sdata.tcs, instance.GetDevice()),
@@ -208,18 +342,13 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::TessellationEval);
-    if (infos[stage]) {
+    if (stages[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = modules[stage],
+            .module = stage_modules[stage],
             .pName = "main",
         });
     } else if (is_rect_list || is_quad_list) {
-        if (!preloading) {
-            const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
-            sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                AuxShaderType::PassthroughTES, fs_info);
-        }
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
             .module = CompileSPV(sdata.tes, instance.GetDevice()),
@@ -227,18 +356,13 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::Fragment);
-    if (infos[stage]) {
+    if (stages[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = modules[stage],
+            .module = stage_modules[stage],
             .pName = "main",
         });
-    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
-        if (!preloading) {
-            const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
-
-            sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
-        }
+    } else if (clip_discard) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
             .module = CompileSPV(sdata.fragment, instance.GetDevice()),
@@ -272,7 +396,7 @@ GraphicsPipeline::GraphicsPipeline(
     }
 
     std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
-    std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 num_samples) {
+    std::ranges::transform(key.color_samples, color_samples.begin(), [this](u8 num_samples) {
         return num_samples ? LiverpoolToVK::NumSamples(num_samples, instance.GetColorSampleCounts())
                            : vk::SampleCountFlagBits::e1;
     });
@@ -312,14 +436,47 @@ GraphicsPipeline::GraphicsPipeline(
         const auto alpha_blend =
             control.separate_alpha_blend ? LiverpoolToVK::BlendOp(control.alpha_func) : color_blend;
 
+        // Vulkan ignores blend factors for min/max, but a factor that zeroes one operand
+        // makes the operation collapse to a plain selection: min(s, 0) is 0 and max(s, 0)
+        // is s for normalized alpha. Rewrite those to the equivalent add so the result is
+        // exact instead of leaving the other operand to survive.
+        auto eff_src_alpha = src_alpha;
+        auto eff_dst_alpha = dst_alpha;
+        auto eff_alpha_blend = alpha_blend;
+        if (alpha_blend == vk::BlendOp::eMin || alpha_blend == vk::BlendOp::eMax) {
+            const bool takes_max = alpha_blend == vk::BlendOp::eMax;
+            if (src_alpha == vk::BlendFactor::eOne && dst_alpha == vk::BlendFactor::eZero) {
+                eff_alpha_blend = vk::BlendOp::eAdd;
+                eff_src_alpha = takes_max ? vk::BlendFactor::eOne : vk::BlendFactor::eZero;
+                eff_dst_alpha = vk::BlendFactor::eZero;
+            } else if (src_alpha == vk::BlendFactor::eZero && dst_alpha == vk::BlendFactor::eOne) {
+                eff_alpha_blend = vk::BlendOp::eAdd;
+                eff_src_alpha = vk::BlendFactor::eZero;
+                eff_dst_alpha = takes_max ? vk::BlendFactor::eOne : vk::BlendFactor::eZero;
+            }
+        }
+
+        const auto color_scaled_min_max =
+            (color_blend == vk::BlendOp::eMin || color_blend == vk::BlendOp::eMax) &&
+            (src_color != vk::BlendFactor::eOne || dst_color != vk::BlendFactor::eOne) &&
+            !key.color_buffers[i].blend_self_scale;
+        const auto alpha_scaled_min_max =
+            (eff_alpha_blend == vk::BlendOp::eMin || eff_alpha_blend == vk::BlendOp::eMax) &&
+            (eff_src_alpha != vk::BlendFactor::eOne || eff_dst_alpha != vk::BlendFactor::eOne);
+        if (color_scaled_min_max || alpha_scaled_min_max) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Unimplemented use of min/max blend op with blend factor not equal to one.");
+        }
+
         attachments[i] = vk::PipelineColorBlendAttachmentState{
             .blendEnable = control.enable,
             .srcColorBlendFactor = src_color,
             .dstColorBlendFactor = dst_color,
             .colorBlendOp = color_blend,
-            .srcAlphaBlendFactor = src_alpha,
-            .dstAlphaBlendFactor = dst_alpha,
-            .alphaBlendOp = alpha_blend,
+            .srcAlphaBlendFactor = eff_src_alpha,
+            .dstAlphaBlendFactor = eff_dst_alpha,
+            .alphaBlendOp = eff_alpha_blend,
             .colorWriteMask =
                 instance.IsDynamicColorWriteMaskSupported()
                     ? vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
@@ -360,34 +517,11 @@ GraphicsPipeline::GraphicsPipeline(
                                                      : vk::BlendFactor::eZero; // 1-A
         }
 
-        auto& attachment = attachments[i];
-        LiverpoolToVK::NormalizeMinMaxBlend(attachment.colorBlendOp, attachment.srcColorBlendFactor,
-                                            attachment.dstColorBlendFactor,
-                                            key.color_buffers[i].num_format);
-        LiverpoolToVK::NormalizeMinMaxBlend(attachment.alphaBlendOp, attachment.srcAlphaBlendFactor,
-                                            attachment.dstAlphaBlendFactor,
-                                            key.color_buffers[i].num_format);
-
-        const auto color_scaled_min_max =
-            (attachment.colorBlendOp == vk::BlendOp::eMin ||
-             attachment.colorBlendOp == vk::BlendOp::eMax) &&
-            (attachment.srcColorBlendFactor != vk::BlendFactor::eOne ||
-             attachment.dstColorBlendFactor != vk::BlendFactor::eOne);
-        const auto alpha_scaled_min_max =
-            (attachment.alphaBlendOp == vk::BlendOp::eMin ||
-             attachment.alphaBlendOp == vk::BlendOp::eMax) &&
-            (attachment.srcAlphaBlendFactor != vk::BlendFactor::eOne ||
-             attachment.dstAlphaBlendFactor != vk::BlendFactor::eOne);
-        if (control.enable && (color_scaled_min_max || alpha_scaled_min_max)) {
-            LOG_WARNING(
-                Render_Vulkan,
-                "Unimplemented use of min/max blend op with blend factor not equal to one.");
-        }
-
         // bbport HDR, mode 5: the game's second glow, added after its tone mapping (8c08444c,
         // src alpha 1 + dst), scaled live by the in-game Bloom slider: the source is weighted by
         // the blend constant, set per draw (Rasterizer::UpdateColorBlendingState).
         const auto* fs = stages[u32(Shader::SwStage::Fragment)];
+        auto& attachment = attachments[i];
         if (i == 0 && control.enable && fs && fs->pgm_hash == HdrChannel::GlowAddHash &&
             HdrChannel::Native16() && attachment.colorBlendOp == vk::BlendOp::eAdd &&
             attachment.dstColorBlendFactor == vk::BlendFactor::eOne &&
@@ -411,8 +545,29 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+    // bbport: the reflection pass shades blocks of pixels once (ReflectionShadingRate).
+    const Shader::Info* fragment = stages[u32(Shader::SwStage::Fragment)];
+    const vk::Extent2D shading_rate = ReflectionShadingRate();
+    const bool coarse = instance.IsPipelineShadingRateEnabled() && fragment &&
+                        fragment->pgm_hash == ReflectionFragmentShader &&
+                        (shading_rate.width > 1 || shading_rate.height > 1);
+    const vk::PipelineFragmentShadingRateStateCreateInfoKHR shading_rate_ci = {
         .pNext = &pipeline_rendering_ci,
+        .fragmentSize = shading_rate,
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eKeep},
+    };
+    if (coarse) {
+        static std::atomic_flag said = ATOMIC_FLAG_INIT;
+        if (!said.test_and_set()) {
+            std::printf("Reflections (SSR): pass built with %ux%u blocks\n", shading_rate.width,
+                        shading_rate.height);
+        }
+    }
+
+    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+        .pNext = coarse ? static_cast<const void*>(&shading_rate_ci)
+                        : static_cast<const void*>(&pipeline_rendering_ci),
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -520,23 +675,22 @@ void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1) const {
     using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
-    if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
+    if (!fetch_shader || fetch_shader->attributes.empty()) {
         return;
     }
     const auto& vs_info = GetStage(Shader::SwStage::Vertex);
-    for (u32 semantic = 0; semantic < fetch_shader.attributes.size(); ++semantic) {
-        const auto& attrib = fetch_shader.attributes[semantic];
+    for (const auto& attrib : fetch_shader->attributes) {
         const auto step_rate = attrib.GetStepRate();
         const auto buffer = attrib.GetSharp(vs_info);
         attributes.push_back(Attribute{
-            .location = semantic,
-            .binding = semantic,
-            .format = LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt()),
+            .location = attrib.semantic,
+            .binding = attrib.semantic,
+            .format = LiverpoolToVK::VertexInputFormat(buffer),
             .offset = 0,
         });
         bindings.push_back(Binding{
-            .binding = semantic,
-            .stride = buffer.GetStride(),
+            .binding = attrib.semantic,
+            .stride = LiverpoolToVK::VertexInputStride(buffer),
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
         });
@@ -547,7 +701,7 @@ void GraphicsPipeline::GetVertexInputs(
             bindings.back().divisor = divisor;
         } else if (step_rate != InstanceIdType::None) {
             divisors.push_back(vk::VertexInputBindingDivisorDescriptionEXT{
-                .binding = semantic,
+                .binding = attrib.semantic,
                 .divisor = divisor,
             });
         }

@@ -53,6 +53,7 @@ public:
         u32 hdr_native16 = 0;
         // bbport HDR, live: the game's black level taken down to 0, in units of paper white.
         float hdr_black_floor = 0.0f;
+        u32 sdr_on_hdr = 0; // bbport: SDR swapchain on a display Windows runs in HDR
     };
 
     void Create(vk::Device device, vk::Format surface_format);

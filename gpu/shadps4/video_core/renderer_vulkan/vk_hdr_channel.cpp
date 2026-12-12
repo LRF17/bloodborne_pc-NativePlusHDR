@@ -51,9 +51,10 @@ const TonemapVariant* FindVariant(u64 hash) {
     return it != TonemapVariants.end() && it->hash == u32(hash) ? &*it : nullptr;
 }
 
-// SPIR-V reading and patching for the generic pass: the names (OpName) and the Binding and
-// Location decorations of a module.
-constexpr u32 SpvOpName = 5, SpvOpDecorate = 71, SpvOpSpecConstantTrue = 48,
+// SPIR-V reading and patching for the generic pass: the names (OpName), the Binding and
+// Location decorations and the image types of a module.
+constexpr u32 SpvOpName = 5, SpvOpTypeImage = 25, SpvOpTypePointer = 32, SpvOpVariable = 59,
+              SpvOpDecorate = 71, SpvOpSpecConstantTrue = 48,
               SpvOpSpecConstantFalse = 49, SpvDecorationSpecId = 1, SpvDecorationLocation = 30,
               SpvDecorationBinding = 33;
 
@@ -61,12 +62,36 @@ struct SpvInterface {
     std::unordered_map<std::string, std::vector<u32>> ids; ///< name -> ids
     std::unordered_map<u32, u32> binding;                    ///< id -> Binding
     std::unordered_map<u32, u32> location;                   ///< id -> Location
+    std::unordered_map<u32, u32> image_types;  ///< image type id -> Dim, arrayed, multisampled
+    std::unordered_map<u32, u32> pointees;     ///< pointer type id -> pointed type id
+    std::unordered_map<u32, u32> variables;    ///< variable id -> pointer type id
 
     std::optional<u32> Binding(const std::string& name) const {
         return Find(name, binding);
     }
     std::optional<u32> Location(const std::string& name) const {
         return Find(name, location);
+    }
+    /// The type of the image called `name`: what the image view bound there has to be.
+    std::optional<u32> ImageShape(const std::string& name) const {
+        const auto it = ids.find(name);
+        if (it == ids.end()) {
+            return std::nullopt;
+        }
+        for (const u32 id : it->second) {
+            const auto variable = variables.find(id);
+            if (variable == variables.end()) {
+                continue;
+            }
+            const auto pointee = pointees.find(variable->second);
+            if (pointee == pointees.end()) {
+                continue;
+            }
+            if (const auto shape = image_types.find(pointee->second); shape != image_types.end()) {
+                return shape->second;
+            }
+        }
+        return std::nullopt;
     }
 
 private:
@@ -101,6 +126,12 @@ SpvInterface ReadInterface(std::span<const u32> spv) {
             } else if (spv[i + 2] == SpvDecorationLocation) {
                 out.location[spv[i + 1]] = spv[i + 3];
             }
+        } else if (opcode == SpvOpTypeImage && count >= 9) {
+            out.image_types[spv[i + 1]] = spv[i + 3] | (spv[i + 5] << 8) | (spv[i + 6] << 9);
+        } else if (opcode == SpvOpTypePointer && count >= 4) {
+            out.pointees[spv[i + 1]] = spv[i + 3];
+        } else if (opcode == SpvOpVariable && count >= 4) {
+            out.variables[spv[i + 2]] = spv[i + 1];
         }
         i += count;
     }
@@ -220,6 +251,14 @@ std::optional<std::vector<u32>> BuildComposite(const TonemapVariant& v, std::spa
 
     std::vector<u32> spv(std::begin(BB_COMPOSITE_HDR_FRAG), std::end(BB_COMPOSITE_HDR_FRAG));
     const SpvInterface ours = ReadInterface(spv);
+    const std::pair<const char*, int> images_used[] = {
+        {"bb_img_scene", v.img_scene}, {"bb_img_mult", v.img_mult}, {"bb_img_bloom", v.img_bloom}};
+    for (const auto& [name, index] : images_used) {
+        if (in.ImageShape(fmt::format("fs_img{}", index)) != ours.ImageShape(name)) {
+            *why = fmt::format("fs_img{} has another texture type", index);
+            return std::nullopt;
+        }
+    }
     const auto it = bindings.begin();
     const bool ok =
         SetDecoration(spv, ours, "bb_ssbo", SpvDecorationBinding, *buffer_binding) &&
@@ -238,7 +277,7 @@ std::optional<std::vector<u32>> BuildComposite(const TonemapVariant& v, std::spa
         return std::nullopt;
     }
     // Default: extend the game's curve up to 10000 nits; the final pass grades and tonemaps.
-    // In mode 5, PsychoV30 (scene) overrides that curve live through bb_hdr2 push constants
+    // In mode 5, PsychoV30 (scene) overrides that curve live through push constants
     // and tonemaps here instead. The final pass then only handles display output.
     const float paper = float(EmulatorSettings.GetHdrPaperWhite());
     const float peak = std::max(10000.0f / paper, HdrChannel::Knee() + 0.05f);
@@ -407,7 +446,8 @@ std::vector<u32> HdrChannel::ChainReplacement(u64 pgm_hash, std::span<const u32>
     bool ok = true;
     for (const char* name : bindings) {
         const auto value = in.Binding(name);
-        ok = ok && value && SetDecoration(spv, ours, name, SpvDecorationBinding, *value);
+        ok = ok && value && SetDecoration(spv, ours, name, SpvDecorationBinding, *value) &&
+             in.ImageShape(name) == ours.ImageShape(name); // samplers have none
     }
     for (const char* name : locations) {
         const auto value = in.Location(name);
@@ -555,9 +595,11 @@ u32 HdrChannel::Tonemapper() {
     if (s.hdr_preset == 0) {
         return u32(BbSettings::HdrToneMapperVanilla);
     }
-    const int tonemapper = std::clamp(s.hdr_tonemapper.load(), 0, BbSettings::HdrToneMapperPsychoScene);
-    // PsychoV30 on the scene needs the 16-bit chain (the composite); elsewhere PsychoV30.
-    if (tonemapper == BbSettings::HdrToneMapperPsychoScene && !Native16()) {
+    const int tonemapper = std::clamp(s.hdr_tonemapper.load(), 0, BbSettings::HdrToneMapperMax);
+    // Vanilla+ and PsychoV work on the scene and need the 16-bit chain (the composite);
+    // elsewhere PsychoV30 (hybrid).
+    if ((tonemapper == BbSettings::HdrToneMapperPsychoScene ||
+         tonemapper == BbSettings::HdrToneMapperVanillaPlus) && !Native16()) {
         return 1u;
     }
     return u32(tonemapper);

@@ -163,11 +163,15 @@ private:
     void CaptureHudless(VideoCore::ImageId color);
     void CaptureHudlessUi();
     void RunScaled();
+    void ShowScaledMotion(vk::CommandBuffer cmdbuf, u32 render_width, u32 render_height);
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
     /// bbport HDR, mode 5: copies the UI image (the scene before the UI) for the HUD brightness;
     /// `ui_layout` and `stage`/`access` describe the UI image's last use. Returns its layout.
     vk::ImageLayout SnapshotScene(vk::CommandBuffer& cmd, vk::ImageLayout ui_layout,
                                   vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
+    /// Makes the scaled path's images and DLSS feature on a menu or loading screen frame, once,
+    /// ahead of the first world frame.
+    void PrepareScaled();
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     /// The UI image's format for this guest target (RGBA16F in the HDR 16-bit chain).
     vk::Format UiColorFormat(const VideoCore::Image& color) const;
@@ -203,17 +207,27 @@ private:
     bool RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,
                     const Dlss::Resource& depth, u32 w, u32 h, u32 ow, u32 oh, float frame_ms,
                     bool hdr);
-    /// Records FSR 4 into output_image; on a permanent failure FSR 3 takes over.
-    bool RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image color, Fsr4Upscaler::Image depth,
-                    u32 w, u32 h, u32 ow, u32 oh, float frame_ms);
+    /// Records FSR 4 and returns its actual output when requested; FSR 3 takes over on failure.
+    bool RecordFsr4(vk::CommandBuffer &cmdbuf, Fsr4Upscaler::Image color, Fsr4Upscaler::Image depth,
+                    u32 w, u32 h, u32 ow, u32 oh, float frame_ms, bool hdr = true,
+                    Fsr4Upscaler::Image *produced = nullptr);
     void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth);
     /// Mode 5: decode the finished chain before temporal reconstruction, encode its result
     /// before the game's UI/display passes. Both images are distinct and in General layout.
     void RecordHdrTransfer(vk::CommandBuffer cmdbuf, vk::Image source, vk::ImageView source_view,
                            vk::Image target, vk::ImageView target_view, u32 w, u32 h, bool encode);
+    enum class HostSharpenPath { Unknown, Off, Zero, FusedUi, DirectFp16, CopyFp32 };
+    void ReportHostSharpenPath(HostSharpenPath path, u32 width, u32 height);
+    /// Host RCAS for FSR 4.1.1/4.1.2: FP16 input into a separate FP16 image.
+    /// Retained as a fallback when direct RGBA8 UI composition is unavailable.
+    bool DirectSharpen(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image& produced);
+    /// FSR 4.1 (Vulkan/DX12): RCAS into the RGBA8 UI target, with
+    /// the same FP16 intermediate rounding as DirectSharpen followed by its blit.
+    bool FusedSharpenToUi(vk::CommandBuffer cmdbuf, const Fsr4Upscaler::Image& produced);
     /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1): one more RCAS pass over the target
     /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
-    void ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, bool ldr, u32 w, u32 h);
+    void ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, bool ldr, u32 w, u32 h,
+                      vk::ImageView supplied_view = {});
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -224,6 +238,8 @@ private:
     int applied_preset = -1;
     int applied_upscaler = -1;
     int applied_hdr_path = -1;
+    unsigned applied_upscaler_request = 0;
+    int applied_fsr_backend = -1;
     bool dispatched_last_frame = false;
     bool last_active = false, last_jitter = false;
 
@@ -295,6 +311,8 @@ private:
     bool resources_ready = false; ///< images below match width/height/out size
     bool resources_fsr4 = false;  ///< made for FSR 4 (no FSR 3 context)
     bool resources_taa = false;
+    bool resources_made = false; ///< images or an FSR 3 context were made (may be in flight)
+    bool scaled_prepared = false; ///< PrepareScaled ran
     std::unique_ptr<Fsr4Upscaler> fsr4;
     bool fsr4_failed = false;
     bool dlss_failed = false;
@@ -317,6 +335,9 @@ private:
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
+    vk::UniqueDescriptorSetLayout motion_debug_desc_layout;
+    vk::UniquePipelineLayout motion_debug_pipeline_layout;
+    vk::UniquePipeline motion_debug_pipeline;
     std::array<VideoCore::UniqueImage, 2> taa_history;
     std::array<vk::UniqueImageView, 2> taa_history_views;
     u32 taa_next = 0;
@@ -328,6 +349,13 @@ private:
     vk::UniquePipelineLayout taa_sharpen_pipeline_layout;
     vk::UniquePipeline taa_sharpen_pipeline;
     vk::UniquePipeline taa_sharpen_ldr_pipeline;
+    vk::UniquePipeline taa_sharpen_direct_pipeline;
+    vk::UniquePipeline taa_sharpen_fused_pipeline;
+    HostSharpenPath reported_sharpen_path = HostSharpenPath::Unknown;
+    u32 reported_sharpen_width = 0, reported_sharpen_height = 0;
+    VideoCore::UniqueImage direct_sharpen_image;
+    vk::UniqueImageView direct_sharpen_view;
+    u32 direct_sharpen_width = 0, direct_sharpen_height = 0;
     // ExtraSharpen: a copy of the upscaled frame (RCAS reads neighbours) and the target views.
     VideoCore::UniqueImage extra_sharpen_image;
     vk::UniqueImageView extra_sharpen_view;

@@ -16,7 +16,9 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <source_location>
 
+#include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -25,7 +27,6 @@
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
-#include "vulkan/vulkan.hpp"
 
 namespace tracy {
 class VkCtxScope;
@@ -669,7 +670,11 @@ private:
 class Scheduler {
 public:
     /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
-    explicit Scheduler(const Instance& instance, bool threaded_recording = false);
+    explicit Scheduler(const Instance& instance, bool threaded_recording = false,
+                       vk::Queue execution_queue = {});
+    // Called by this scheduler's recording thread between presentations; retires the old queue.
+    void SetExecutionQueue(vk::Queue queue);
+    vk::Queue ExecutionQueue() const { return execution_queue; }
     ~Scheduler();
 
     /// Sends the current execution context to the GPU
@@ -681,15 +686,23 @@ public:
     void Flush();
 
     /// Sends the current execution context to the GPU and waits for it to complete.
-    void Finish();
+    void Finish(std::source_location where = std::source_location::current());
+
+    // Applied to the next submission, before it can consume external GPU output.
+    void WaitExternal(vk::Semaphore semaphore, u64 value) {
+        ASSERT(!pending_external_wait);
+        pending_external_wait = semaphore;
+        pending_external_value = value;
+    }
 
     /// bbport: waits for the work submitted so far but leaves the command buffer being
     /// recorded open, so a CommandBuffer() the caller holds stays valid (Finish() submits it:
     /// recording into a submitted buffer crashes AMD's driver).
-    void WaitSubmitted();
+    void WaitSubmitted(std::source_location where = std::source_location::current());
 
-    /// Waits for the given tick to trigger on the GPU.
-    void Wait(u64 tick);
+    /// Waits for the given tick to trigger on the GPU. `where`: the caller, for the wait
+    /// statistics (BB_FRAME_STATS).
+    void Wait(u64 tick, std::source_location where = std::source_location::current());
 
     /// Attempts to execute operations whose tick the GPU has caught up with.
     void PopPendingOperations();
@@ -731,6 +744,18 @@ public:
 
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
     static void TraceDirectRecording(void* caller);
+
+    /// bbport: the first upload of a new texture goes into a command buffer submitted ahead of
+    /// the current one (SubmitExecution), all of them together before the draws: the tiled data
+    /// copied to VRAM, the detile dispatches, one barrier, the image copies. In line, each one
+    /// ended the render pass and waited at barriers between the draws, and the detile shader
+    /// read host memory over the bus (owner PC, PCIe 3.0, first frame after a load: ~850 new
+    /// textures, worst frame 76-83 ms -> 67-75 ms). BB_FRONT_UPLOADS=0: in line, as before.
+    [[nodiscard]] bool FrontUploads() const;
+    void RecordFrontStaging(std::function<void(vk::CommandBuffer)>&& func);
+    void RecordFrontCompute(std::function<void(vk::CommandBuffer)>&& func);
+    void RecordFrontCopy(std::span<const vk::ImageMemoryBarrier2> barriers,
+                         std::function<void(vk::CommandBuffer)>&& func);
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
@@ -804,19 +829,14 @@ public:
     /// bbport: guest memory copies on the recording thread (small ones, RecordHostCopy) or the
     /// copy threads (BbCopy::Async) must be done before the guest learns the GPU is past them
     /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
-    /// submission that reads them. Waits for all.
+    /// submission that reads them. Waits for all; with 6 CPUs or more the small ones the
+    /// recording thread has not started yet run here instead (else, or BB_COPY_HELP=0: waits
+    /// for the recording thread to reach them, behind every command recorded before them).
     void WaitHostCopies();
 
-    /// Runs `copy` on the recording thread in order with the commands (the thread spins for
+    /// Runs `item` on the recording thread in order with the commands (the thread spins for
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
-    template <typename Func>
-    void RecordHostCopy(Func&& copy) {
-        Record([copy = std::forward<Func>(copy), this,
-                seq = ++host_copies_issued](vk::CommandBuffer) {
-            copy();
-            host_copies_done.store(seq, std::memory_order_release);
-        });
-    }
+    void RecordHostCopy(const BbCopy::Item& item);
 
     /// bbport: runs `signal` once the guest memory copies issued so far are done, without
     /// waiting here: the recording thread reaches it after the copies queued before it and hands
@@ -894,11 +914,20 @@ private:
 
 private:
     const Instance& instance;
+    vk::Queue execution_queue;
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;
     SubmitFunc on_submit{};
     vk::CommandBuffer current_cmdbuf;
+    /// bbport: work for the command buffer ahead of the current one (RecordFrontCompute).
+    std::mutex front_mutex;
+    std::vector<std::function<void(vk::CommandBuffer)>> front_staging;
+    std::vector<std::function<void(vk::CommandBuffer)>> front_compute;
+    std::vector<vk::ImageMemoryBarrier2> front_barriers;
+    std::vector<std::function<void(vk::CommandBuffer)>> front_copies;
+    vk::Semaphore pending_external_wait{};
+    u64 pending_external_value{};
     std::condition_variable_any event_cv;
     struct PendingOp {
         Common::UniqueFunction<void> callback;
@@ -926,8 +955,28 @@ private:
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
+    /// bbport: small guest copies handed to the recording thread (RecordHostCopy), oldest
+    /// first. Whichever thread claims one runs it: the recording thread when it reaches it, or
+    /// the thread recording commands in WaitHostCopies(). An entry is dropped once the
+    /// recording thread has passed it (host_copies_done), as it holds a pointer to it until then.
+    struct HostCopyJob {
+        BbCopy::Item item;
+        std::atomic<u8> state{0}; ///< 0 queued, 1 running, 2 done
+        explicit HostCopyJob(const BbCopy::Item& item_) : item{item_} {}
+        bool Claim() {
+            u8 queued = 0;
+            return state.compare_exchange_strong(queued, 1, std::memory_order_acq_rel);
+        }
+        void Run() {
+            item.run(item);
+            state.store(2, std::memory_order_release);
+        }
+    };
+    std::deque<HostCopyJob> host_copy_jobs; ///< by the thread recording (A or B)
+    u64 host_copy_jobs_front = 0;           ///< sequence number of host_copy_jobs.front() - 1
+    u64 host_copies_waited = 0;             ///< copies up to this one are done
     u64 host_copies_issued = 0;
-    std::atomic<u64> host_copies_done{0};
+    std::atomic<u64> host_copies_done{0}; ///< copies the recording thread has passed
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =
         std::make_shared<std::atomic<u64>>(0);

@@ -31,6 +31,81 @@
 #include "sdl_window.h"
 #include "bloodborne_cam.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#ifdef _WIN32
+// After the other headers, so that its macros reach none of them.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+// bbport: input freshness (BB_LATENCY_LOG=1 or BB_FRAME_STATS=1): how often the window thread
+// takes the input events and how old they are when the game reads the pad, every 5 seconds.
+namespace {
+std::atomic<s64> g_last_pump_ns{0};
+std::atomic<s64> g_pump_sum_ns{0}, g_pump_max_ns{0};
+std::atomic<u32> g_pumps{0};
+s64 SteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+bool InputLog() {
+    static const bool value = [] {
+        const char* a = std::getenv("BB_LATENCY_LOG");
+        const char* b = std::getenv("BB_FRAME_STATS");
+        return (a && a[0] == '1') || (b && b[0] == '1');
+    }();
+    return value;
+}
+void NoteInputPump() {
+    const s64 now = SteadyNs();
+    const s64 last = g_last_pump_ns.exchange(now, std::memory_order_relaxed);
+    if (last && InputLog()) {
+        const s64 gap = now - last;
+        g_pump_sum_ns += gap;
+        ++g_pumps;
+        s64 max = g_pump_max_ns.load(std::memory_order_relaxed);
+        while (gap > max && !g_pump_max_ns.compare_exchange_weak(max, gap)) {
+        }
+    }
+}
+} // namespace
+
+extern "C" void bbgpu_input_note_read(void) {
+    if (!InputLog()) {
+        return;
+    }
+    static std::mutex mutex;
+    static s64 window_start = 0, age_sum = 0, age_max = 0;
+    static u32 reads = 0;
+    const s64 now = SteadyNs();
+    std::scoped_lock lock{mutex};
+    const s64 last = g_last_pump_ns.load(std::memory_order_relaxed);
+    if (last) {
+        const s64 age = now - last;
+        age_sum += age;
+        age_max = std::max(age_max, age);
+        ++reads;
+    }
+    if (!window_start) {
+        window_start = now;
+    }
+    if (now - window_start >= 5'000'000'000LL && reads) {
+        const u32 pumps = g_pumps.exchange(0);
+        const s64 pump_sum = g_pump_sum_ns.exchange(0), pump_max = g_pump_max_ns.exchange(0);
+        std::printf("Input: %u pad reads/s, input %.2f ms old when read (worst %.2f); events "
+                    "taken every %.2f ms (worst %.2f)\n",
+                    u32(reads * 1e9 / double(now - window_start)), age_sum / 1e6 / reads,
+                    age_max / 1e6, pumps ? pump_sum / 1e6 / pumps : 0.0, pump_max / 1e6);
+        window_start = now;
+        age_sum = age_max = 0;
+        reads = 0;
+    }
+}
 
 extern "C" {
 // runtime_memory.c
@@ -190,6 +265,19 @@ std::thread g_window_thread;
 std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 bool g_window_ready;
+
+// bbport: ends the process at once, without anyone's exit code. On Windows std::_Exit still
+// goes through ExitProcess, which first stops every other thread and then runs each loaded
+// DLL's process-detach code; a driver DLL (DLSS Frame Generation's) that waits there for one of
+// its own threads waits forever, and the game stayed in the background after its window was
+// closed. TerminateProcess runs no detach code, as runtime_restart already ends a process.
+[[noreturn]] void EndProcessNow(int code) {
+    std::fflush(nullptr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+    std::_Exit(code);
+}
 } // namespace
 
 u32 BbDisplayRefreshHz() {
@@ -234,8 +322,16 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 #endif
     Core::Emulator::FillElfInfo(*config);
     const std::string title = config->title ? config->title : "Bloodborne";
-    const s32 width = config->width, height = config->height;
+    // A window (not fullscreen) opens at the chosen output size: at the game's 1920x1080 it
+    // showed a 1440p or 4K output shrunk into 1080p, every other pixel skipped (blocky UI,
+    // shimmering edges). WindowSDL fits it to the screen.
+    const auto& settings = BbSettings::Get();
+    const int output = settings.output_res.load();
+    const bool known = output >= 0 && output < int(std::size(BbSettings::OutputWidths));
+    const s32 width = known ? BbSettings::OutputWidths[output] : config->width;
+    const s32 height = known ? BbSettings::OutputHeights[output] : config->height;
     g_window_thread = std::thread([title, width, height] {
+        // (input measurement: see bbgpu_input_note_read)
         Common::SetCurrentThreadName("bb:window");
         auto* window = new Frontend::WindowSDL(width, height, title.c_str());
         {
@@ -245,11 +341,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         }
         g_window_cv.notify_all();
         while (window->PollEvents()) {
-            SDL_Delay(2);
+            NoteInputPump();
+            // Keyboard and mouse events reach the game at most a millisecond late.
+            SDL_Delay(1);
         }
         LOG_INFO(Frontend, "Window closed by user");
-        std::fflush(stdout);
-        std::_Exit(0);
+        EndProcessNow(0);
     });
     g_window_thread.detach();
     {
@@ -347,6 +444,10 @@ extern "C" int bbgpu_overlay_captures_input(void) {
     return BbOverlay::CapturesInput() ? 1 : 0;
 }
 
+extern "C" void bbgpu_trophy_unlocked(int id) {
+    BbOverlay::TrophyUnlocked(id);
+}
+
 extern "C" int bbgpu_audio_muted(void) {
     return g_window && BbSettings::Get().mute_unfocused && !g_window->IsFocused() ? 1 : 0;
 }
@@ -369,6 +470,10 @@ extern "C" int bbgpu_text_input_poll(char* out, uint64_t size) {
     return state;
 }
 
+extern "C" void bbgpu_text_input_cancel(void) {
+    if (g_window) g_window->CancelTextInput();
+}
+
 extern "C" void bbgpu_mouse_take(BbMouseInput* out) {
     if (!out) return;
     if (!g_window) { std::memset(out, 0, sizeof(*out)); return; }
@@ -379,6 +484,8 @@ extern "C" void bbgpu_mouse_take(BbMouseInput* out) {
     out->buttons = mouse.buttons;
     out->wheel = mouse.wheel;
     out->captured = mouse.captured ? 1 : 0;
+    const Core::BloodborneCam& cam = Core::BloodborneCam::Instance();
+    out->locked_on = cam.IsEnabled() && cam.IsLockedOn() ? 1 : 0;
 }
 
 extern "C" void bbgpu_input_configure(int mouse_mode_available, int32_t toggle_scancode, int32_t reload_scancode) {

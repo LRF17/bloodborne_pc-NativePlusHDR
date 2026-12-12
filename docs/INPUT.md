@@ -15,6 +15,12 @@ whether or not a controller is connected. When more than one source is bound to 
 output, buttons need only one source held; stick axes add their contributions together (and
 are then clamped and passed through the deadzone), matching shadPS4.
 
+With more than one controller listed (a virtual "Xbox 360 Controller" left by DS4Windows, ViGEm or
+Steam, next to the real one), the game reads the first one until another gets a button press or a
+stick push, then follows that one; the log says `gamepad switched to ...`. A controller that only
+keeps reporting the same held state never takes over. `BB_PAD_FOLLOW=0` keeps the old way: always
+the first controller.
+
 ## Outputs
 
 | Output | What it does |
@@ -95,7 +101,7 @@ layout, after Ryan Sousa's keyboard and mouse fork:
 | Transform / firearm (L1 / L2) | Right click / Shift + right click or Left Ctrl |
 | Interact, confirm (Cross) | E / Enter |
 | Quick item (Square) / blood vial (Triangle) | R / F |
-| Lock on (R3) / jump (L3) | Q or wheel click / C |
+| Lock on (R3) / left stick click (L3) | Q or wheel click / C |
 | Items (d-pad up/down) | ↑ ↓ or wheel |
 | Weapons (d-pad left/right) | ← → or Shift + wheel |
 | Game menu / gestures / key items | Tab or Esc / G / Backspace |

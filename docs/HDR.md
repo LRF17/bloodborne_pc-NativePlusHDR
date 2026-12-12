@@ -150,7 +150,7 @@ Chromatic Aberration en direct, grain, puis fiabilité du mode 5 dans toutes les
   que les modes 4 et 5 n'utilisent plus. Détection du HUD : heuristique (11 captures : HUD ≤ 203 nits).
 
 **PsychoV30 sur la scène, par défaut (18/10, soir : `d5365a4`, `5a36e74`, puis LUT).**
-- **Tone mapper `hdr_tonemapper` = 3, affiché « PsychoV30 », défaut** (mode 5 ; ailleurs repli sur l'hybride 1).
+- **Tone mapper `hdr_tonemapper` = 3, affiché « PsychoV » (ancien défaut ; le défaut est Vanilla+, 4)** (mode 5 ; ailleurs repli sur l'hybride 1).
   PsychoV30 tourne une seule fois, dans le draw delta du composite (`bb_curve_psychov_scene`,
   `bb_composite_hdr.frag`), sur la scène linéaire à la place de la courbe du jeu : gris ancré (entrée où la courbe
   du jeu vaut 0,18 → 0,18), contraste = pente log-log du jeu au gris × curseur, Exposure / Highlights / Shadows /
@@ -610,3 +610,24 @@ de la branche `hdr` (onglet Actions du fork → dernière « Windows build » r�
    Compresser le dossier `shader/dumps` du dossier de sauvegardes et l'envoyer.
 
 À remonter : les observations des points 2 et 3, le `last_run.log` si quelque chose cloche, le zip du point 4.
+
+## Vanilla+ and PsychoV (from LRF17/LanternEngine-NativePlusHDR, 0.9.43.1)
+
+Mode 5 (the 16-bit chain) gets the tone mappers of the Lantern fork's Native+ (`docs/TONEMAPPERS.md` there):
+
+- **Vanilla+** (`hdr_tonemapper=4`, the default of a new installation), souperman9's, from his RenoDX Bloodborne
+  mod: the game's curve below a scene value of 0.18, its tangent above (per channel), the bloom **added**
+  (no screen blend, no clamp), the game's color matrix, then RenoDX's user grading (the menu's sliders) and
+  `CInfinityRollOff` (anchor 0.18, strength 1.5) per channel to the display's peak. The brightest lights keep
+  the game's hues and reach the peak; mid and low tones are the game's. The old PsychoV30 (scene) it replaces as
+  default clamped the bloom per channel and tended to the peak only slowly, which read as a flatter frame.
+- **PsychoV** (`hdr_tonemapper=3`): RenoDX's PsychoV-30 with the game's slope as `cone_response_exponent` and the
+  bloom added to its signal; three sliders take it towards Vanilla+: Vanilla+ Highlights (`hdr_vplus_highlights`),
+  Hue Correction (`hdr_hue_correction`) and Vanilla+ Shadows (`hdr_vplus_shadows`, `hdr_vplus_shadows_deeper`),
+  0..100 %, 0 by default. Its target gamut is BT.709 here (the Lantern fork's BT.2020 target and gamut bridge are
+  not ported).
+- Words: the tone mapper's word is `PushData::HdrMode` (the last of the HDR words at the end of `ud_regs`, which
+  now start at `HdrUdIndex` 6): 4 Vanilla+, 16 PsychoV, plus PsychoV's percentages from bit 8 (Highlights), 16
+  (Shadows), 23 (Keep Deeper Blacks) and 24 (Hue Correction); stored plus one (0: not set).
+- Check against the fork's table (interior curve k 2.30, c 0.46, peak 1000 nits, game white 203): Vanilla+ at a
+  scene value of 1 gives 439 nits (the fork's 439).

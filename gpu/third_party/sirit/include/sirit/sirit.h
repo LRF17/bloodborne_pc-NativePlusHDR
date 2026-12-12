@@ -210,6 +210,10 @@ public:
     /// Returns a numeric scalar constant.
     Id Constant(Id result_type, const Literal& literal);
 
+    /// Returns a numeric scalar specialization constant (its value given at pipeline creation;
+    /// decorate it with SpecId).
+    Id SpecConstant(Id result_type, const Literal& literal);
+
     /// Returns a numeric scalar constant.
     Id ConstantComposite(Id result_type, std::span<const Id> constituents);
 
@@ -852,12 +856,11 @@ public:
     /// operand is the result. If both operands are NaN, the result is a NaN.
     Id OpNMax(Id result_type, Id x, Id y);
 
-    /// Result is min(max(x, minVal), maxVal). Result is undefined if minVal > maxVal.
-    /// The semantics used by min() and max() are those of FMin and FMax.
+    /// Result is min(max(x, minVal), maxVal). Result is undefined if minVal > maxVal.The semantics
+    /// used by min() and max() are those of FMin and FMax.
     Id OpFClamp(Id result_type, Id x, Id min_val, Id max_val);
 
-    /// Result is min(max(x, minVal), maxVal). The resulting value is poison if minVal > maxVal.
-    /// The semantics used by min() and max() are those of NMin and NMax.
+    /// Result is min(max(x, minVal), maxVal) with NMin/NMax semantics: a NaN x gives minVal.
     Id OpNClamp(Id result_type, Id x, Id min_val, Id max_val);
 
     /// Result is min(max(x, minVal), maxVal), where x, minVal and maxVal are interpreted as
